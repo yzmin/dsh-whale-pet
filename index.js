@@ -85,6 +85,8 @@ const MAX_RECORDS = 80;
 const MAX_DAILY_DAYS = 30;
 /** Bounded pending-approval ledger; permissions are rare, so this is generous. */
 const MAX_APPROVALS = 20;
+/** Bound unresolved tool calls remembered for Search/Fetch success pairing. */
+const MAX_PENDING_TOOL_CALLS = 500;
 
 /**
  * Listener options for every lifecycle subscription below.
@@ -142,6 +144,22 @@ function addUsage(target, usage) {
 /** Sum every billable bucket: `reasoningTokens` is already inside output. */
 function tokensTotal(tokens) {
   return tokens.inputTokens + tokens.outputTokens + tokens.cacheReadTokens + tokens.cacheWriteTokens;
+}
+
+/** Flat Search / Fetch fees are per successful request, not per token. */
+function emptyFees() {
+  return { search: 0, fetch: 0 };
+}
+
+function cloneFees(fees) {
+  return {
+    search: typeof fees?.search === 'number' && Number.isFinite(fees.search) ? Math.max(0, fees.search) : 0,
+    fetch: typeof fees?.fetch === 'number' && Number.isFinite(fees.fetch) ? Math.max(0, fees.fetch) : 0,
+  };
+}
+
+function storedFees(value) {
+  return cloneFees(value);
 }
 
 /** Deep-copy a bucket set so a response never shares state with the ledger. */
@@ -207,7 +225,7 @@ function storedModels(value) {
 
 /** One Beijing calendar day of billable usage, with its own model map. */
 function emptyDay(date) {
-  return { date, tokens: emptyTokens(), periods: emptyPeriods(), models: emptyModels() };
+  return { date, tokens: emptyTokens(), periods: emptyPeriods(), models: emptyModels(), fees: emptyFees() };
 }
 
 /** Deep-copy one day bucket. */
@@ -217,6 +235,7 @@ function cloneDay(day) {
     tokens: cloneTokens(day?.tokens ?? emptyTokens()),
     periods: clonePeriods(day?.periods ?? emptyPeriods()),
     models: cloneModels(day?.models ?? emptyModels()),
+    fees: cloneFees(day?.fees),
   };
 }
 
@@ -242,6 +261,7 @@ function storedDays(value) {
       tokens: storedTokens(day.tokens),
       periods: storedPeriods(day.periods),
       models: storedModels(day.models),
+      fees: storedFees(day.fees),
     };
   }
   return days;
@@ -535,6 +555,15 @@ export function apply(ctx) {
    * for a disposed session; a decision removes its own row.
    */
   const approvals = new Map();
+  /** `tool/call` id → { sessionId, kind } for Search/Fetch success pairing. */
+  const pendingToolCalls = new Map();
+  /** Map a DeepSeek-hosted search/fetch tool to its flat fee bucket. */
+  const feeKindForTool = (name) => {
+    const normalized = typeof name === 'string' ? name.toLowerCase().replace(/[-_\s]/gu, '') : '';
+    if (normalized === 'websearch') return 'search';
+    if (normalized === 'webfetch') return 'fetch';
+    return undefined;
+  };
 
   /** Read or create the per-session accounting row. */
   const totalsOf = (sessionId) => {
@@ -548,6 +577,7 @@ export function apply(ctx) {
         periods: emptyPeriods(),
         models: emptyModels(),
         days: {},
+        fees: emptyFees(),
       };
       sessionTotals.set(sessionId, entry);
     }
@@ -585,6 +615,7 @@ export function apply(ctx) {
           periods: clonePeriods(entry.periods),
           models: cloneModels(entry.models),
           days: cloneDays(entry.days),
+          fees: cloneFees(entry.fees),
         }));
       mkdirSync(dirname(PERIOD_STORE), { recursive: true });
       writeFileSync(PERIOD_STORE, JSON.stringify({
@@ -616,6 +647,7 @@ export function apply(ctx) {
           periods: storedPeriods(row.periods),
           models: storedModels(row.models),
           days: storedDays(row.days),
+          fees: storedFees(row.fees),
         });
         if (typeof row.label === 'string' && row.label !== '') labels.set(row.id, clip(row.label, 80));
       }
@@ -657,11 +689,17 @@ export function apply(ctx) {
       mergePeriods(target[key], periods);
     }
   };
+  /** Merge flat Search / Fetch request counts. */
+  const mergeFees = (target, source) => {
+    target.search += Math.max(0, Number(source?.search) || 0);
+    target.fetch += Math.max(0, Number(source?.fetch) || 0);
+  };
   /** Merge one day bucket into another; the caller guarantees the same date. */
   const mergeDay = (target, source) => {
     mergeTokens(target.tokens, source.tokens);
     mergePeriods(target.periods, source.periods);
     mergeModels(target.models, source.models);
+    mergeFees(target.fees, source.fees);
   };
   /** Merge a date-keyed day map into another. */
   const mergeDays = (target, source) => {
@@ -686,6 +724,15 @@ export function apply(ctx) {
     addUsage(day.periods[period], usage);
     addModelUsage(day.models, model, usage, period);
     // Keep a rolling month of days for the 30-day usage view.
+    const keys = Object.keys(days).sort();
+    while (keys.length > MAX_DAILY_DAYS) delete days[keys.shift()];
+  };
+  /** Record one successful Search/Fetch request into its Beijing day. */
+  const addDayFee = (days, time, kind) => {
+    const date = beijingDayKey(time);
+    if (date === '') return;
+    if (days[date] === undefined) days[date] = emptyDay(date);
+    days[date].fees[kind] += 1;
     const keys = Object.keys(days).sort();
     while (keys.length > MAX_DAILY_DAYS) delete days[keys.shift()];
   };
@@ -916,6 +963,35 @@ export function apply(ctx) {
       case 'tool/call': {
         const episode = episodeOf(sessionId, now);
         episode.tools += 1;
+        const toolName = typeof data?.name === 'string' ? data.name : data?.toolName;
+        const kind = feeKindForTool(toolName);
+        const callId = typeof data?.callId === 'string' ? data.callId : undefined;
+        if (kind !== undefined && callId !== undefined) {
+          pendingToolCalls.set(callId, { sessionId, kind });
+          if (pendingToolCalls.size > MAX_PENDING_TOOL_CALLS) {
+            const oldest = pendingToolCalls.keys().next().value;
+            if (oldest !== undefined) pendingToolCalls.delete(oldest);
+          }
+        }
+        break;
+      }
+      case 'tool/result': {
+        // Search and Fetch are billed per successful request. A tool/result
+        // completes the matching tool/call; an isError result is not billed.
+        const callId = typeof data?.message?.toolCallId === 'string'
+          ? data.message.toolCallId
+          : typeof data?.message?.callId === 'string'
+            ? data.message.callId
+            : typeof data?.callId === 'string' ? data.callId : undefined;
+        if (callId === undefined) break;
+        const pending = pendingToolCalls.get(callId);
+        if (pending === undefined) break;
+        pendingToolCalls.delete(callId);
+        if (data?.error !== undefined || data?.message?.isError === true) break;
+        const totals = totalsOf(pending.sessionId);
+        totals.fees[pending.kind] += 1;
+        addDayFee(totals.days, now, pending.kind);
+        persist();
         break;
       }
       case 'approval/asked': {
@@ -991,6 +1067,9 @@ export function apply(ctx) {
     for (const [key, approval] of approvals) {
       if (approval.sessionId === sessionId) approvals.delete(key);
     }
+    for (const [callId, pending] of pendingToolCalls) {
+      if (pending.sessionId === sessionId) pendingToolCalls.delete(callId);
+    }
     // Deliberately KEEP `sessionTotals`: a disposed session's tokens were really
     // spent, and the accounting should outlive the live registry entry.
   }, GLOBAL);
@@ -1064,6 +1143,7 @@ export function apply(ctx) {
         const days = entry.days === undefined ? {} : cloneDays(entry.days);
         if (live !== undefined && live.days !== undefined) mergeDays(days, live.days);
         mergeDays(allDays, days);
+        const fees = entry.fees === undefined ? emptyFees() : cloneFees(entry.fees);
         const todayKey = beijingDayKey(now);
         const today = days[todayKey] === undefined ? emptyDay(todayKey) : cloneDay(days[todayKey]);
         const startedAt = entry.startedAt;
@@ -1084,6 +1164,7 @@ export function apply(ctx) {
           tokens,
           periods,
           models,
+          fees,
           today,
           periodsFrom: entry.periodsFrom,
           totalTokens: tokensTotal(tokens),
@@ -1112,7 +1193,7 @@ export function apply(ctx) {
       .map((date) => cloneDay(allDays[date]));
 
     return {
-      version: 7,
+      version: 8,
       now,
       busy: active.length > 0,
       active,
