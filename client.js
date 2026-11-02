@@ -2067,6 +2067,8 @@ window.__ModuleLoader__.load({
         todayCount = today.length;
       }
       const todayBilled = tokensTotal(todayTokens);
+      const todayModelRequests = typeof todayTokens.requests === 'number' ? todayTokens.requests : 0;
+      const todayTotalRequests = todayModelRequests + todayFeesCounts.search + todayFeesCounts.fetch;
       const todayLedger = Object.keys(todayModels).length > 0 ? priceModelLedger(todayModels, table, model) : undefined;
       const todayCost = todayLedger !== undefined && todayLedger.models.length > 0
         ? todayLedger
@@ -2094,6 +2096,9 @@ window.__ModuleLoader__.load({
         ? ledger
         : priceOrFlat(session.periods, t, table, model, rate);
       const sessionFees = priceFees(session.fees, table);
+      const modelRequests = typeof t.requests === 'number' && Number.isFinite(t.requests) ? Math.max(0, t.requests) : 0;
+      const feeRequests = sessionFees.search + sessionFees.fetch;
+      const totalRequests = modelRequests + feeRequests;
       const grandTotal = shownCost.total + sessionFees.total;
       const peakBucket = zeroTokens();
       const offBucket = zeroTokens();
@@ -2315,19 +2320,30 @@ window.__ModuleLoader__.load({
               `缓存写入 ${count(t.cacheWriteTokens)} 按 miss 计费，已包含在“缓存未命中”行。`,
             )
           : null,
-        sessionFees.total > 0
+        session.fees !== undefined
           ? h(
               'div',
               { className: `${PREFIX}-kv` },
-              h('span', { className: `${PREFIX}-k` }, 'Search / Fetch'),
-              h('span', { className: `${PREFIX}-v` }, money(sessionFees.total, symbol)),
+              h('span', { className: `${PREFIX}-k` }, 'Search / Fetch 请求'),
+              h('span', { className: `${PREFIX}-v` }, `${count(feeRequests)} 次`),
               h(
                 'span',
                 { className: `${PREFIX}-note` },
-                `搜索 ${count(sessionFees.search)} 次 · 抓取 ${count(sessionFees.fetch)} 次 · 按成功请求`,
+                `搜索 ${count(sessionFees.search)} · 抓取 ${count(sessionFees.fetch)} · ${money(sessionFees.total, symbol)}`,
               ),
             )
           : null,
+        h(
+          'div',
+          { className: `${PREFIX}-kv` },
+          h('span', { className: `${PREFIX}-k` }, '请求总数 Total requests'),
+          h('span', { className: `${PREFIX}-v` }, `${count(totalRequests)} 次`),
+          h(
+            'span',
+            { className: `${PREFIX}-note` },
+            `模型 ${count(modelRequests)} · 搜索 ${count(sessionFees.search)} · 抓取 ${count(sessionFees.fetch)}`,
+          ),
+        ),
         h(
           'div',
           { className: `${PREFIX}-kv ${PREFIX}-kvtot` },
@@ -2346,6 +2362,17 @@ window.__ModuleLoader__.load({
           h('span', { className: `${PREFIX}-k` }, '今日计费 token Billed'),
           h('span', { className: `${PREFIX}-v` }, todayBilled > 0 ? count(todayBilled) : '—'),
           h('span', { className: `${PREFIX}-note` }, `${todayCount} 次交互 · 跨会话`),
+        ),
+        h(
+          'div',
+          { className: `${PREFIX}-kv` },
+          h('span', { className: `${PREFIX}-k` }, '今日请求 Today requests'),
+          h('span', { className: `${PREFIX}-v` }, `${count(todayTotalRequests)} 次`),
+          h(
+            'span',
+            { className: `${PREFIX}-note` },
+            `模型 ${count(todayModelRequests)} · 搜索 ${count(todayFeesCounts.search)} · 抓取 ${count(todayFeesCounts.fetch)}`,
+          ),
         ),
         h(
           'div',

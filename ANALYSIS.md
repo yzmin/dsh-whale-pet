@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 被分析版本 | `dsh-whale-pet@1.0.0`（profile 中由 GitHub tarball 安装） |
-| 优化版本 | `1.8.0`（1.6.0 补节假日、按实际模型计价、Host 按日账本；1.7.0 分时段合计 + 近 30 天；1.8.0 Search/Fetch 按成功请求计费） |
+| 优化版本 | `1.8.1`（1.6.0 补节假日、按实际模型计价、Host 按日账本；1.7.0 分时段合计 + 近 30 天；1.8.0 Search/Fetch 计费；1.8.1 面板显示请求总数/今日请求数） |
 | 对照插件 | `dsh-context@0.73.3` |
 | 运行环境 | DeepSeek Harness Web GUI（profile `desktop`） |
 | 改动范围 | Host `index.js`（待授权折叠）+ Browser `client.js`（上下文面板 / 紧急音 / 轮询） |
