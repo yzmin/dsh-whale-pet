@@ -113,6 +113,8 @@ install_bundle  target: https://example.com/dsh-whale-pet.tgz
 
 `1.7.0` 增加忙时/闲时合计（在 Token 构成表内显示），并把 Host 按日账本从 8 天扩到 30 天，快照 `version: 7` 顶层返回 `history`，面板可展开查看最近 30 天每天的 token 与费用。客户端还会把 `history` 缓存到 localStorage，Host 重启期间已缓存的日期仍可显示；但需要**重启一次 DSH** 才会生成 Host 的 30 天历史，升级前的 8 天数据保留，更早的数据无法补回。
 
+`1.7.2` 按 2026-11-02 的官方价目复核：模型 token 费率、峰谷时段和节假日口径与当前表一致，无需改价；但 Search / Fetch 已从 2026-11-01 起按成功请求收费（CNY ¥5 / 1,000 次、USD $0.75 / 1,000 次），Host 快照没有按次计数，因此面板估算只覆盖模型 token，并已明确标注这一范围。
+
 ## 依赖情况
 
 **没有任何运行时依赖,也没有 import。** 不需要 `node_modules`、不需要构建步骤:

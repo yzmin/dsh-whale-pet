@@ -2383,6 +2383,8 @@ window.__ModuleLoader__.load({
           h('br'),
           '高峰时段为北京时间周一至周五 09–12、14–18 点（即 UTC 01–04、06–10）；已内置 2026 年法定节假日并按低谷计费，2027 年需更新节假日表。',
           h('br'),
+          '计费范围：仅模型 token。Search / Fetch 自 2026-11-01 起按成功请求收费（CNY ¥5 / 1,000 次，USD $0.75 / 1,000 次），当前 Host 快照没有按次计数，因此未计入本地估算。',
+          h('br'),
           'dsh-context 的 Context Stats 以 models.dev 谷价 ×2 估算，与官方 USD 价目一致；两边仍不同时，通常来自自定义 provider 的模型映射或实际账单折扣。',
           session.source === 'client'
             ? h('span', null, h('br'), '数据来源：浏览器会话投影（主机端尚未上报，因此没有分次明细与请求次数）。')
