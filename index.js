@@ -599,43 +599,67 @@ export function apply(ctx) {
 
   /** Persist settled per-session peak/off buckets across DSH restarts. */
   let persistWarned = false;
+  let storeSavedAt = 0;
+  /**
+   * The profile store may be read-only under the Host sandbox. Once a session
+   * supplies its workspace cwd, also write a fallback there; the workspace is
+   * writable under the normal workspace-write policy.
+   */
+  let workspaceStore;
+  const storePayload = () => {
+    const sessions = [...sessionTotals]
+      .filter(([sessionId, entry]) => isSessionKey(sessionId) && entry !== undefined)
+      .sort((left, right) => (left[1].lastEventAt ?? 0) - (right[1].lastEventAt ?? 0))
+      .slice(-MAX_STORED_SESSIONS)
+      .map(([sessionId, entry]) => ({
+        id: sessionId,
+        label: labels.get(sessionId),
+        startedAt: entry.startedAt,
+        lastEventAt: entry.lastEventAt,
+        periodsFrom: entry.periodsFrom,
+        tokens: cloneTokens(entry.tokens),
+        periods: clonePeriods(entry.periods),
+        models: cloneModels(entry.models),
+        days: cloneDays(entry.days),
+        fees: cloneFees(entry.fees),
+      }));
+    return {
+      version: PERIOD_STORE_VERSION,
+      savedAt: Date.now(),
+      sessions,
+      // Today is derived from the per-session day ledgers above, so they must
+      // survive a Host restart too; the interaction records are kept for the
+      // per-episode list and as a fallback for older Host versions.
+      records: records.slice(0, MAX_RECORDS),
+    };
+  };
+  const writeStore = (path, payload) => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(payload), 'utf8');
+  };
   const persist = () => {
-    try {
-      const sessions = [...sessionTotals]
-        .filter(([sessionId, entry]) => isSessionKey(sessionId) && entry !== undefined)
-        .sort((left, right) => (left[1].lastEventAt ?? 0) - (right[1].lastEventAt ?? 0))
-        .slice(-MAX_STORED_SESSIONS)
-        .map(([sessionId, entry]) => ({
-          id: sessionId,
-          label: labels.get(sessionId),
-          startedAt: entry.startedAt,
-          lastEventAt: entry.lastEventAt,
-          periodsFrom: entry.periodsFrom,
-          tokens: cloneTokens(entry.tokens),
-          periods: clonePeriods(entry.periods),
-          models: cloneModels(entry.models),
-          days: cloneDays(entry.days),
-          fees: cloneFees(entry.fees),
-        }));
-      mkdirSync(dirname(PERIOD_STORE), { recursive: true });
-      writeFileSync(PERIOD_STORE, JSON.stringify({
-        version: PERIOD_STORE_VERSION,
-        savedAt: Date.now(),
-        sessions,
-        // Today is derived from the per-session day ledgers above, so they must
-        // survive a Host restart too; the interaction records are kept for the
-        // per-episode list and as a fallback for older Host versions.
-        records: records.slice(0, MAX_RECORDS),
-      }), 'utf8');
-    } catch (error) {
-      if (!persistWarned) {
-        persistWarned = true;
-        warn(ctx, `pet-whale: could not persist periods — ${error instanceof Error ? error.message : String(error)}`);
+    const payload = storePayload();
+    const paths = workspaceStore === undefined ? [PERIOD_STORE] : [workspaceStore, PERIOD_STORE];
+    let wrote = false;
+    let lastError;
+    for (const path of paths) {
+      try {
+        writeStore(path, payload);
+        wrote = true;
+      } catch (error) {
+        lastError = error;
       }
+    }
+    if (wrote) {
+      storeSavedAt = payload.savedAt;
+    } else if (!persistWarned) {
+      persistWarned = true;
+      warn(ctx, `pet-whale: could not persist periods — ${lastError instanceof Error ? lastError.message : String(lastError)}`);
     }
   };
   try {
     const stored = JSON.parse(readFileSync(PERIOD_STORE, 'utf8'));
+    storeSavedAt = typeof stored?.savedAt === 'number' ? stored.savedAt : 0;
     if ((stored?.version === 1 || stored?.version === PERIOD_STORE_VERSION) && Array.isArray(stored.sessions)) {
       for (const row of stored.sessions) {
         if (!isSessionKey(row?.id)) continue;
@@ -670,6 +694,66 @@ export function apply(ctx) {
       warn(ctx, `pet-whale: could not read periods — ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+
+  /**
+   * Load the workspace fallback if it is newer than the profile store.
+   *
+   * The Host sandbox can make the profile store read-only even though reads
+   * work. The fallback lives under the session cwd, which is writable under the
+   * normal workspace-write policy, and is only consulted once a session tells
+   * us its cwd.
+   */
+  const loadFallbackStore = (path) => {
+    try {
+      const stored = JSON.parse(readFileSync(path, 'utf8'));
+      if (stored?.version !== 1 && stored?.version !== PERIOD_STORE_VERSION) return;
+      if (!Array.isArray(stored.sessions)) return;
+      const savedAt = typeof stored.savedAt === 'number' ? stored.savedAt : 0;
+      if (savedAt <= storeSavedAt) return;
+      sessionTotals.clear();
+      records.length = 0;
+      labels.clear();
+      nextId = 1;
+      for (const row of stored.sessions) {
+        if (!isSessionKey(row?.id)) continue;
+        sessionTotals.set(row.id, {
+          startedAt: epochMs(row.startedAt),
+          lastEventAt: epochMs(row.lastEventAt),
+          periodsFrom: epochMs(row.periodsFrom),
+          tokens: storedTokens(row.tokens),
+          periods: storedPeriods(row.periods),
+          models: storedModels(row.models),
+          days: storedDays(row.days),
+          fees: storedFees(row.fees),
+        });
+        if (typeof row.label === 'string' && row.label !== '') labels.set(row.id, clip(row.label, 80));
+      }
+      if (Array.isArray(stored.records)) {
+        for (const row of stored.records) {
+          if (row === null || typeof row !== 'object' || !isSessionKey(row.sessionId)) continue;
+          if (typeof row.startedAt !== 'number' || typeof row.endedAt !== 'number') continue;
+          records.push(row);
+          if (typeof row.id === 'number' && Number.isFinite(row.id)) {
+            nextId = Math.max(nextId, Math.floor(row.id) + 1);
+          }
+        }
+        if (records.length > MAX_RECORDS) records.length = MAX_RECORDS;
+      }
+      storeSavedAt = savedAt;
+    } catch {
+      /* no fallback yet, or not readable */
+    }
+  };
+
+  const rememberWorkspace = (session) => {
+    if (workspaceStore !== undefined) return;
+    const cwd = session?.header?.cwd;
+    if (typeof cwd !== 'string' || cwd === '') return;
+    const path = join(cwd, '.dsh-pet-whale', 'periods.json');
+    if (path === PERIOD_STORE) return;
+    workspaceStore = path;
+    loadFallbackStore(path);
+  };
 
   /** Add one bucket set into another, field by field. */
   const mergeTokens = (target, source) => {
@@ -890,6 +974,7 @@ export function apply(ctx) {
   ctx.on('session/event', (session, event) => {
     const sessionId = session?.id;
     if (!isSessionKey(sessionId)) return;
+    rememberWorkspace(session);
     const now = event.time;
     const data = event.data;
 

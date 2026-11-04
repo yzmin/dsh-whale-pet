@@ -115,6 +115,8 @@ install_bundle  target: https://example.com/dsh-whale-pet.tgz
 
 `1.7.2` 按 2026-11-02 的官方价目复核：模型 token 费率、峰谷时段和节假日口径与当前表一致，无需改价。Search / Fetch 从 2026-11-01 起按成功请求收费（CNY ¥5 / 1,000 次、USD $0.75 / 1,000 次）；`1.8.0` 起 Host 记录成功的 `web_search` / `web_fetch` 工具结果并持久化，费用计入总合计、Today 和近 30 天，快照升到 `version: 8`，需要**重启一次 DSH**。`1.8.1` 在面板增加 `请求总数 Total requests` 和 `今日请求 Today requests`，分别列出模型 / 搜索 / 抓取次数；一次工具调用含多个查询时仍按一次计，属于估算。
 
+`1.9.0` 修复 Host 在真实进程里写不了 profile `periods.json` 的问题：写文件时会同时在会话 cwd 下写 `.dsh-pet-whale/periods.json`，启动后取到 cwd 时优先加载较新的回退文件。工作区属于 `workspace-write` 可写范围，因此 periods / fees / records 可以跨重启保留；仍需**重启一次 DSH** 加载新的 Host 代码。
+
 ## 依赖情况
 
 **没有任何运行时依赖,也没有 import。** 不需要 `node_modules`、不需要构建步骤:
