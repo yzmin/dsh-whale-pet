@@ -89,6 +89,8 @@ const MAX_DAILY_DAYS = 30;
  * after it only the returned tokens are billed as model input.
  */
 const SEARCH_FEE_END_MS = Date.parse('2026-11-18T12:00:00+08:00');
+/** Days strictly after this Beijing date have no billable Search/Fetch fees. */
+const SEARCH_FEE_CUTOFF_DAY = '2026-11-18';
 /** Bounded pending-approval ledger; permissions are rare, so this is generous. */
 const MAX_APPROVALS = 20;
 /** Bound unresolved tool calls remembered for Search/Fetch success pairing. */
@@ -289,6 +291,15 @@ function storedDays(value) {
       fees: storedFees(day.fees),
       calls: day.calls === undefined ? storedFees(day.fees) : storedCalls(day.calls),
     };
+    if (date > SEARCH_FEE_CUTOFF_DAY) {
+      // Older builds kept charging after the official cutoff. Preserve the
+      // successful-call count but erase any fee from those days.
+      days[date].calls = {
+        search: Math.max(days[date].calls.search, days[date].fees.search),
+        fetch: Math.max(days[date].calls.fetch, days[date].fees.fetch),
+      };
+      days[date].fees = emptyFees();
+    }
   }
   return days;
 }
@@ -685,12 +696,43 @@ export function apply(ctx) {
       warn(ctx, `pet-whale: could not persist periods — ${lastError instanceof Error ? lastError.message : String(lastError)}`);
     }
   };
+  /**
+   * Remove legacy post-cutoff Search/Fetch fees from a loaded session.
+   * Cached day fees are authoritative when present; old session totals may
+   * still include the invalid part, so subtract it and keep the larger of the
+   * remaining total and the surviving day sum.
+   */
+  const feesAfterCutoff = (row, days) => {
+    const original = storedFees(row?.fees);
+    const invalid = emptyFees();
+    for (const [date, day] of Object.entries(row?.days ?? {})) {
+      if (date <= SEARCH_FEE_CUTOFF_DAY || day === null || typeof day !== 'object') continue;
+      const fees = storedFees(day.fees);
+      invalid.search += fees.search;
+      invalid.fetch += fees.fetch;
+    }
+    const remaining = {
+      search: Math.max(0, original.search - invalid.search),
+      fetch: Math.max(0, original.fetch - invalid.fetch),
+    };
+    const fromDays = emptyFees();
+    for (const day of Object.values(days)) {
+      fromDays.search += day.fees?.search ?? 0;
+      fromDays.fetch += day.fees?.fetch ?? 0;
+    }
+    return {
+      search: Math.max(remaining.search, fromDays.search),
+      fetch: Math.max(remaining.fetch, fromDays.fetch),
+    };
+  };
+
   try {
     const stored = JSON.parse(readFileSync(PERIOD_STORE, 'utf8'));
     storeSavedAt = typeof stored?.savedAt === 'number' ? stored.savedAt : 0;
     if ((stored?.version === 1 || stored?.version === PERIOD_STORE_VERSION) && Array.isArray(stored.sessions)) {
       for (const row of stored.sessions) {
         if (!isSessionKey(row?.id)) continue;
+        const days = storedDays(row.days);
         sessionTotals.set(row.id, {
           startedAt: epochMs(row.startedAt),
           lastEventAt: epochMs(row.lastEventAt),
@@ -698,8 +740,8 @@ export function apply(ctx) {
           tokens: storedTokens(row.tokens),
           periods: storedPeriods(row.periods),
           models: storedModels(row.models),
-          days: storedDays(row.days),
-          fees: storedFees(row.fees),
+          days,
+          fees: feesAfterCutoff(row, days),
           calls: row.calls === undefined ? storedFees(row.fees) : storedCalls(row.calls),
         });
         if (typeof row.label === 'string' && row.label !== '') labels.set(row.id, clip(row.label, 80));
@@ -745,6 +787,7 @@ export function apply(ctx) {
       nextId = 1;
       for (const row of stored.sessions) {
         if (!isSessionKey(row?.id)) continue;
+        const days = storedDays(row.days);
         sessionTotals.set(row.id, {
           startedAt: epochMs(row.startedAt),
           lastEventAt: epochMs(row.lastEventAt),
@@ -752,8 +795,8 @@ export function apply(ctx) {
           tokens: storedTokens(row.tokens),
           periods: storedPeriods(row.periods),
           models: storedModels(row.models),
-          days: storedDays(row.days),
-          fees: storedFees(row.fees),
+          days,
+          fees: feesAfterCutoff(row, days),
           calls: row.calls === undefined ? storedFees(row.fees) : storedCalls(row.calls),
         });
         if (typeof row.label === 'string' && row.label !== '') labels.set(row.id, clip(row.label, 80));
