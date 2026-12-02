@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 被分析版本 | `dsh-whale-pet@1.0.0`（profile 中由 GitHub tarball 安装） |
-| 优化版本 | `1.9.0`（1.6.0 补节假日、按实际模型计价、Host 按日账本；1.7.0 分时段合计 + 近 30 天；1.8.0 Search/Fetch 计费；1.9.0 Host 持久化回退到工作区） |
+| 优化版本 | `1.10.0`（1.8.0 Search/Fetch 计费；1.9.0 Host 持久化回退；1.10.0 服务端 Search/Fetch 调用在 2026-11-18 12:00 后免费） |
 | 对照插件 | `dsh-context@0.73.3` |
 | 运行环境 | DeepSeek Harness Web GUI（profile `desktop`） |
 | 改动范围 | Host `index.js`（待授权折叠）+ Browser `client.js`（上下文面板 / 紧急音 / 轮询） |
@@ -63,6 +63,7 @@
 | 24 | **缺少分时段汇总与每日费用查询** | Token 构成表按桶分行，用户需要自己把命中/未命中/输出相加才能得到忙时或闲时的总费用；Today 只给当天，无法回看最近 30 天每天的费用。 | 表内增加“合计 Total”行，按忙时/闲时两列分别显示 token 总量与费用；Host 的按日账本从 8 天扩到 30 天，快照 v7 返回顶层 `history`，面板可展开近 30 天每日 token 与费用（v1.7.0/v1.7.1）。 |
 | 25 | **Search / Fetch 从 2026-11-01 起按次收费，原面板未计入** | 官方价目页 2026-11-02 复核：模型 token 费率仍为 Flash ¥0.04/2/8、Pro ¥0.30/9/27（峰时），与当前表完全一致；Search / Fetch 已从 2026-11-01 起按成功请求收费（CNY ¥5/1,000，USD $0.75/1,000）。 | 模型费率无需改动；Host v8 对 `web_search` / `web_fetch` 的 `tool/call` 与成功 `tool/result` 配对计数，持久化到 session/day，费用计入总合计、Today 和 30 天视图（v1.8.0）。一次调用多查询仍按一次计，属估算。 |
 | 26 | **Host 无法写入 profile 的 periods.json，重启丢失 fees/periods** | 实测 Host v8 的 `persist()` 在真实进程中没有更新 `C:\Users\Administrator\.dsh\profiles\desktop\storages\pet-whale\periods.json`（仍是 10-22 的 v1 文件），但内存计数正常；宿主写 profile 被沙箱/权限挡住。 | `persist()` 同时写入会话 cwd 下的 `.dsh-pet-whale/periods.json` 作为回退；启动后在首个 session 事件取得 cwd，若回退文件比 profile 文件新则加载。工作区在 workspace-write 策略内可写（v1.9.0）。 |
+| 27 | **官方 2026-11-18 12:00 起服务端 Search/Fetch 工具调用免费** | 2026-12-02 复核官方价目：模型 token 费率未变；Search/Fetch 独立 API 仍为 ¥5 / $0.75 每 1,000 次，但调用模型触发的服务端搜索/网页抓取工具调用自北京时间 2026-11-18 12:00 起不再按次计费，结果只按模型 token 计。旧实现继续对所有成功工具调用收 ¥0.005/次，截止后会多算。 | Host v9 分开记录 `calls`（全部成功调用）与 `fees`（仅截止前计费）；`tool/result` 在截止后只增加 calls，不加 fees。客户端显示“计费 N / 免费 M”，请求总数按 calls 统计，费用只按 fees（v1.10.0）。 |
 
 ---
 
@@ -215,7 +216,7 @@ Browser 半侧：
 |---|---|
 | Host | 每个 `step/start` 按北京时间判断：周一至周五 09–12、14–18 为 `peak`，其余为 `off`；该步的 usage 落到对应桶（没有 step 时用 `assistant/message` 时间兜底）；episode/session 都累计 `periods.peak` / `periods.off` |
 | Record | 每个交互记录也带 `periods`，所以“每次交互”的费用可以按它自己的时段算，而不是按渲染时时段 |
-| Snapshot | `version: 8`；每个 session 行增加 `periods`、`periodsFrom`、`models`、`today`、`fees`；顶层增加 `history`（最近 30 天，跨会话合并） |
+| Snapshot | `version: 9`；每个 session 行增加 `periods`、`periodsFrom`、`models`、`today`、`fees`、`calls`；顶层增加 `history`（最近 30 天，跨会话合并） |
 | Client | 优先用 Host `periods`；Host 启动前的记录用 `endedAt` 时间回退；再没有时段就归入忙时；不存在 `partial` / “未分时段”状态 |
 
 峰/谷窗口按北京时间工作日 09–12、14–18；周末按低谷。`1.6.0` 起内置 2026 年法定节假日（国办发明电〔2025〕7号），节假日按低谷；2027 年及以后需要更新 `CN_HOLIDAYS_2026`，未建模的年份仍按高峰保守估算。
@@ -238,7 +239,7 @@ Browser 半侧：
 - **按实际模型计价（v1.6.0）**：Host 快照 v6 在 session / record 上增加 `models`（按 model id 存 peak/off 桶），每个 `assistant/message` 从 `message.source.model` 取真实模型。客户端 `priceModelLedger` 逐模型套费率；Host 升级前只有 `periods` 没有 `models` 的部分，以及浏览器投影多出来的历史 token，都归到当前下拉框选中的 fallback 模型（忙时优先），所以总数不会丢。混用 flash + pro 时不再把 pro 按 flash 计价。
 - **Today 按日账本（v1.6.0）**：Host 会话行增加 `today`（`date` + `tokens` + `periods` + `models`），每次 usage 按北京日期落入会话的 `days` 账本，持久化保留最近 30 天。面板优先汇总所有会话的 `today`，因此覆盖正在运行的回合和 Host 重启前的当天数据；老 Host 没有 `today` 时回退到 80 条记录。记录窗口不再是 Today 的上限。
 - **分时段合计 + 近 30 天（v1.7.0/v1.7.1）**：Token 构成表增加一行“合计 Total”，按忙时/闲时两列分别显示 token 总量与费用，不再单独占用两块；Host 快照 v7 增加顶层 `history`，把各会话的 `days` 合并为最近 30 天，面板可展开查看每天 token 与费用。
-- **Search / Fetch 计费（v1.8.0）**：Host 监听 `tool/call` 的 `name`，对 `web_search` / `web_fetch` 记录 pending；`tool/result` 成功配对后按官方 CNY ¥5/1,000、USD $0.75/1,000 计费，失败或 `isError` 不计。费用存到 session 与 day 的 `fees`，计入总合计、Today 和近 30 天；快照 v8、Host 重启后生效。
+- **Search / Fetch 计费（v1.8.0，v1.10.0 截止）**：Host 监听 `tool/call` 的 `name`，对 `web_search` / `web_fetch` 记录 pending；`tool/result` 成功配对后计入 `calls`，失败或 `isError` 不计。2026-11-18 12:00（北京）前还计入 `fees`，按官方 CNY ¥5/1,000、USD $0.75/1,000 收费；此后服务端工具调用免费，只按返回内容的模型 token 计费。费用存到 session 与 day，计入总合计、Today 和近 30 天；快照 v9、Host 重启后生效。
 - **工作区持久化回退（v1.9.0）**：真实 Host 进程写 profile 的 `periods.json` 被沙箱/权限挡住时，同时写会话 cwd 下的 `.dsh-pet-whale/periods.json`；启动后首个 session 事件取得 cwd，若回退文件更新则加载。工作区在 `workspace-write` 策略内可写，因此 periods/fees/records 能跨重启保留。
 - **Host 快照 v6/v7/v8 / store v2**：v6 新增 `models` / `today`，v7 新增 `history`，v8 新增 session/day `fees`；`periods.json` 版本仍为 2，读取时兼容缺失字段，不需要手工迁移。升级后需重启一次 DSH 才能让 Host 半侧生效。
 
@@ -305,6 +306,7 @@ Host 的 `periods` / `models` 只覆盖本插件进程启动后的请求；要�
 | Host v1.6.0 集成 | 19 通过 / 0 失败：快照 v6、节假日落 off 桶、`models` / `today`、记录携带模型、store v2、重启恢复、v1 store 兼容 |
 | Search/Fetch v1.8.0 Host | 5 通过 / 0 失败：成功 `tool/result` 计费、失败/错误不计、Today/History 携带 fees、快照 v8 |
 | Search/Fetch v1.8.0 客户端 | 6 通过 / 0 失败：费用行、成功次数、总合计、Today、30 天 |
+| Search/Fetch v1.10.0 | Host 5 通过：calls/fees 分离、截止前计费、截止后免费；客户端 4 通过：计费/免费拆分、请求总数 |
 | 授权面板渲染断言 | `需要授权`、工具名 `bash`、原因、会话标签均出现 |
 | `install_bundle` | `application: applied`，安装时 `1.1.0`；当前 link 版本 `1.2.0` |
 | `Config.listConfigs name=dsh-whale-pet` | 存在 `include:pet-whale` |

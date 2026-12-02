@@ -83,6 +83,12 @@ const ASSET_TYPES = new Map([
 const MAX_RECORDS = 80;
 /** Keep a rolling month of per-day usage for the 30-day cost view. */
 const MAX_DAILY_DAYS = 30;
+/**
+ * Server-side search/fetch tool calls stopped being billed at 2026-11-18
+ * 12:00 Beijing time. Before this instant the flat per-request fee applies;
+ * after it only the returned tokens are billed as model input.
+ */
+const SEARCH_FEE_END_MS = Date.parse('2026-11-18T12:00:00+08:00');
 /** Bounded pending-approval ledger; permissions are rare, so this is generous. */
 const MAX_APPROVALS = 20;
 /** Bound unresolved tool calls remembered for Search/Fetch success pairing. */
@@ -162,6 +168,22 @@ function storedFees(value) {
   return cloneFees(value);
 }
 
+/** Successful Search / Fetch tool-call counts, including free calls. */
+function emptyCalls() {
+  return { search: 0, fetch: 0 };
+}
+
+function cloneCalls(calls) {
+  return {
+    search: typeof calls?.search === 'number' && Number.isFinite(calls.search) ? Math.max(0, calls.search) : 0,
+    fetch: typeof calls?.fetch === 'number' && Number.isFinite(calls.fetch) ? Math.max(0, calls.fetch) : 0,
+  };
+}
+
+function storedCalls(value) {
+  return cloneCalls(value);
+}
+
 /** Deep-copy a bucket set so a response never shares state with the ledger. */
 function cloneTokens(tokens) {
   const copy = {};
@@ -225,7 +247,7 @@ function storedModels(value) {
 
 /** One Beijing calendar day of billable usage, with its own model map. */
 function emptyDay(date) {
-  return { date, tokens: emptyTokens(), periods: emptyPeriods(), models: emptyModels(), fees: emptyFees() };
+  return { date, tokens: emptyTokens(), periods: emptyPeriods(), models: emptyModels(), fees: emptyFees(), calls: emptyCalls() };
 }
 
 /** Deep-copy one day bucket. */
@@ -236,6 +258,9 @@ function cloneDay(day) {
     periods: clonePeriods(day?.periods ?? emptyPeriods()),
     models: cloneModels(day?.models ?? emptyModels()),
     fees: cloneFees(day?.fees),
+    // Stores written before `calls` existed only have billable fees. Those
+    // fees are exactly the successful calls from before the cutoff.
+    calls: day?.calls === undefined ? cloneFees(day?.fees) : cloneCalls(day.calls),
   };
 }
 
@@ -262,6 +287,7 @@ function storedDays(value) {
       periods: storedPeriods(day.periods),
       models: storedModels(day.models),
       fees: storedFees(day.fees),
+      calls: day.calls === undefined ? storedFees(day.fees) : storedCalls(day.calls),
     };
   }
   return days;
@@ -578,6 +604,7 @@ export function apply(ctx) {
         models: emptyModels(),
         days: {},
         fees: emptyFees(),
+        calls: emptyCalls(),
       };
       sessionTotals.set(sessionId, entry);
     }
@@ -622,6 +649,7 @@ export function apply(ctx) {
         models: cloneModels(entry.models),
         days: cloneDays(entry.days),
         fees: cloneFees(entry.fees),
+        calls: cloneCalls(entry.calls),
       }));
     return {
       version: PERIOD_STORE_VERSION,
@@ -672,6 +700,7 @@ export function apply(ctx) {
           models: storedModels(row.models),
           days: storedDays(row.days),
           fees: storedFees(row.fees),
+          calls: row.calls === undefined ? storedFees(row.fees) : storedCalls(row.calls),
         });
         if (typeof row.label === 'string' && row.label !== '') labels.set(row.id, clip(row.label, 80));
       }
@@ -725,6 +754,7 @@ export function apply(ctx) {
           models: storedModels(row.models),
           days: storedDays(row.days),
           fees: storedFees(row.fees),
+          calls: row.calls === undefined ? storedFees(row.fees) : storedCalls(row.calls),
         });
         if (typeof row.label === 'string' && row.label !== '') labels.set(row.id, clip(row.label, 80));
       }
@@ -778,12 +808,17 @@ export function apply(ctx) {
     target.search += Math.max(0, Number(source?.search) || 0);
     target.fetch += Math.max(0, Number(source?.fetch) || 0);
   };
+  const mergeCalls = (target, source) => {
+    target.search += Math.max(0, Number(source?.search) || 0);
+    target.fetch += Math.max(0, Number(source?.fetch) || 0);
+  };
   /** Merge one day bucket into another; the caller guarantees the same date. */
   const mergeDay = (target, source) => {
     mergeTokens(target.tokens, source.tokens);
     mergePeriods(target.periods, source.periods);
     mergeModels(target.models, source.models);
     mergeFees(target.fees, source.fees);
+    mergeCalls(target.calls, source.calls);
   };
   /** Merge a date-keyed day map into another. */
   const mergeDays = (target, source) => {
@@ -817,6 +852,15 @@ export function apply(ctx) {
     if (date === '') return;
     if (days[date] === undefined) days[date] = emptyDay(date);
     days[date].fees[kind] += 1;
+    const keys = Object.keys(days).sort();
+    while (keys.length > MAX_DAILY_DAYS) delete days[keys.shift()];
+  };
+  /** Record one successful Search/Fetch tool call, billable or free. */
+  const addDayCall = (days, time, kind) => {
+    const date = beijingDayKey(time);
+    if (date === '') return;
+    if (days[date] === undefined) days[date] = emptyDay(date);
+    days[date].calls[kind] += 1;
     const keys = Object.keys(days).sort();
     while (keys.length > MAX_DAILY_DAYS) delete days[keys.shift()];
   };
@@ -1061,8 +1105,10 @@ export function apply(ctx) {
         break;
       }
       case 'tool/result': {
-        // Search and Fetch are billed per successful request. A tool/result
-        // completes the matching tool/call; an isError result is not billed.
+        // Search and Fetch tool calls are counted on every success. The flat
+        // per-request fee applies only before 2026-11-18 12:00 Beijing; after
+        // that the server-side call is free and its result is billed as model
+        // input tokens.
         const callId = typeof data?.message?.toolCallId === 'string'
           ? data.message.toolCallId
           : typeof data?.message?.callId === 'string'
@@ -1074,8 +1120,14 @@ export function apply(ctx) {
         pendingToolCalls.delete(callId);
         if (data?.error !== undefined || data?.message?.isError === true) break;
         const totals = totalsOf(pending.sessionId);
-        totals.fees[pending.kind] += 1;
-        addDayFee(totals.days, now, pending.kind);
+        if (totals.calls === undefined) totals.calls = emptyCalls();
+        totals.calls[pending.kind] += 1;
+        addDayCall(totals.days, now, pending.kind);
+        const at = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+        if (at < SEARCH_FEE_END_MS) {
+          totals.fees[pending.kind] += 1;
+          addDayFee(totals.days, now, pending.kind);
+        }
         persist();
         break;
       }
@@ -1229,6 +1281,7 @@ export function apply(ctx) {
         if (live !== undefined && live.days !== undefined) mergeDays(days, live.days);
         mergeDays(allDays, days);
         const fees = entry.fees === undefined ? emptyFees() : cloneFees(entry.fees);
+        const calls = entry.calls === undefined ? cloneFees(entry.fees) : cloneCalls(entry.calls);
         const todayKey = beijingDayKey(now);
         const today = days[todayKey] === undefined ? emptyDay(todayKey) : cloneDay(days[todayKey]);
         const startedAt = entry.startedAt;
@@ -1250,6 +1303,7 @@ export function apply(ctx) {
           periods,
           models,
           fees,
+          calls,
           today,
           periodsFrom: entry.periodsFrom,
           totalTokens: tokensTotal(tokens),
@@ -1278,7 +1332,7 @@ export function apply(ctx) {
       .map((date) => cloneDay(allDays[date]));
 
     return {
-      version: 8,
+      version: 9,
       now,
       busy: active.length > 0,
       active,

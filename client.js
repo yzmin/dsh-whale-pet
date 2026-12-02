@@ -2013,11 +2013,12 @@ window.__ModuleLoader__.load({
       const hostDays = (Array.isArray(sessions) ? sessions : [])
         .map((row) => row?.today)
         .filter((day) => day !== undefined && day.date === dayKey);
-      const useHostToday = hostDays.length > 0 && hostDays.some((day) => tokensTotal(day.tokens) > 0 || (day.fees?.search ?? 0) + (day.fees?.fetch ?? 0) > 0);
+      const useHostToday = hostDays.length > 0 && hostDays.some((day) => tokensTotal(day.tokens) > 0 || (day.calls?.search ?? day.fees?.search ?? 0) + (day.calls?.fetch ?? day.fees?.fetch ?? 0) > 0);
       const todayTokens = zeroTokens();
       const todayPeriods = { peak: zeroTokens(), off: zeroTokens() };
       const todayModels = {};
       const todayFeesCounts = zeroFees();
+      const todayCallsCounts = zeroFees();
       let todayCount = 0;
       if (useHostToday) {
         for (const day of hostDays) {
@@ -2027,6 +2028,8 @@ window.__ModuleLoader__.load({
           mergeModelPeriods(todayModels, day.models);
           todayFeesCounts.search += day.fees?.search ?? 0;
           todayFeesCounts.fetch += day.fees?.fetch ?? 0;
+          todayCallsCounts.search += day.calls?.search ?? day.fees?.search ?? 0;
+          todayCallsCounts.fetch += day.calls?.fetch ?? day.fees?.fetch ?? 0;
           todayCount += day.tokens?.requests ?? 0;
         }
         // A v1 store's records can seed today with periods but no model map, and
@@ -2068,7 +2071,7 @@ window.__ModuleLoader__.load({
       }
       const todayBilled = tokensTotal(todayTokens);
       const todayModelRequests = typeof todayTokens.requests === 'number' ? todayTokens.requests : 0;
-      const todayTotalRequests = todayModelRequests + todayFeesCounts.search + todayFeesCounts.fetch;
+      const todayTotalRequests = todayModelRequests + todayCallsCounts.search + todayCallsCounts.fetch;
       const todayLedger = Object.keys(todayModels).length > 0 ? priceModelLedger(todayModels, table, model) : undefined;
       const todayCost = todayLedger !== undefined && todayLedger.models.length > 0
         ? todayLedger
@@ -2096,8 +2099,18 @@ window.__ModuleLoader__.load({
         ? ledger
         : priceOrFlat(session.periods, t, table, model, rate);
       const sessionFees = priceFees(session.fees, table);
+      const sessionCalls = {
+        search: typeof session.calls?.search === 'number'
+          ? Math.max(0, session.calls.search)
+          : Math.max(0, session.fees?.search ?? 0),
+        fetch: typeof session.calls?.fetch === 'number'
+          ? Math.max(0, session.calls.fetch)
+          : Math.max(0, session.fees?.fetch ?? 0),
+      };
       const modelRequests = typeof t.requests === 'number' && Number.isFinite(t.requests) ? Math.max(0, t.requests) : 0;
-      const feeRequests = sessionFees.search + sessionFees.fetch;
+      const feeRequests = sessionCalls.search + sessionCalls.fetch;
+      const billableRequests = sessionFees.search + sessionFees.fetch;
+      const freeRequests = Math.max(0, feeRequests - billableRequests);
       const totalRequests = modelRequests + feeRequests;
       const grandTotal = shownCost.total + sessionFees.total;
       const peakBucket = zeroTokens();
@@ -2320,7 +2333,7 @@ window.__ModuleLoader__.load({
               `缓存写入 ${count(t.cacheWriteTokens)} 按 miss 计费，已包含在“缓存未命中”行。`,
             )
           : null,
-        session.fees !== undefined
+        session.calls !== undefined || session.fees !== undefined
           ? h(
               'div',
               { className: `${PREFIX}-kv` },
@@ -2329,7 +2342,7 @@ window.__ModuleLoader__.load({
               h(
                 'span',
                 { className: `${PREFIX}-note` },
-                `搜索 ${count(sessionFees.search)} · 抓取 ${count(sessionFees.fetch)} · ${money(sessionFees.total, symbol)}`,
+                `搜索 ${count(sessionCalls.search)} · 抓取 ${count(sessionCalls.fetch)} · 计费 ${count(billableRequests)} / 免费 ${count(freeRequests)} 次 · ${money(sessionFees.total, symbol)}`,
               ),
             )
           : null,
@@ -2341,7 +2354,7 @@ window.__ModuleLoader__.load({
           h(
             'span',
             { className: `${PREFIX}-note` },
-            `模型 ${count(modelRequests)} · 搜索 ${count(sessionFees.search)} · 抓取 ${count(sessionFees.fetch)}`,
+            `模型 ${count(modelRequests)} · 搜索 ${count(sessionCalls.search)} · 抓取 ${count(sessionCalls.fetch)}`,
           ),
         ),
         h(
@@ -2352,7 +2365,11 @@ window.__ModuleLoader__.load({
           h(
             'span',
             { className: `${PREFIX}-note` },
-            sessionFees.total > 0 ? '模型 token + Search/Fetch' : '忙时 + 闲时',
+            sessionFees.total > 0
+              ? '模型 token + Search/Fetch'
+              : freeRequests > 0
+                ? '模型 token（Search/Fetch 免费）'
+                : '忙时 + 闲时',
           ),
         ),
         h('div', { className: `${PREFIX}-sectsub` }, '今日用量 · Today'),
@@ -2371,7 +2388,7 @@ window.__ModuleLoader__.load({
           h(
             'span',
             { className: `${PREFIX}-note` },
-            `模型 ${count(todayModelRequests)} · 搜索 ${count(todayFeesCounts.search)} · 抓取 ${count(todayFeesCounts.fetch)}`,
+            `模型 ${count(todayModelRequests)} · 搜索 ${count(todayCallsCounts.search)} · 抓取 ${count(todayCallsCounts.fetch)}`,
           ),
         ),
         h(
@@ -2446,15 +2463,15 @@ window.__ModuleLoader__.load({
                 `闲时 命中 ${symbol}${offRate.hit}/M · 未命中 ${symbol}${offRate.miss}/M · 输出 ${symbol}${offRate.output}/M（每 1M token）`,
               ]),
           h('br'),
-          `Search / Fetch 每次成功请求 ${symbol}${table.fees?.search ?? 0}/次（不区分忙闲）`,
+          `Search / Fetch 服务端工具调用：2026-11-18 12:00 前 ${symbol}${table.fees?.search ?? 0}/次，之后免费；返回内容按模型 token 计费。`,
           h('br'),
           '计费口径：DeepSeek 官方规定（峰时 / 谷时 + 法定节假日）；LiteLLM 网关按官方结算，面板不另加网关价。',
           h('br'),
           '高峰时段为北京时间周一至周五 09–12、14–18 点（即 UTC 01–04、06–10）；已内置 2026 年法定节假日并按低谷计费，2027 年需更新节假日表。',
           h('br'),
-          '计费范围：模型 token + 成功的 Search / Fetch 工具调用。官方单价为 CNY ¥5 / 1,000 次、USD $0.75 / 1,000 次；Host 以成功的 `tool/result` 配对计数，一次调用含多个查询时仍按一次计，属于估算。',
+          '计费范围：模型 token + 2026-11-18 12:00 前的 Search / Fetch 按次费用；此后成功的 Search / Fetch 调用只计 token。Host 以成功的 `tool/result` 配对计数，一次调用含多个查询时仍按一次计，属于估算。',
           h('br'),
-          '每次交互列表的费用只含模型 token；Search / Fetch 计入会话总合计、Today 和近 30 天。',
+          '每次交互列表的费用只含模型 token；Search / Fetch 按次费（仅截止前）计入会话总合计、Today 和近 30 天。',
           h('br'),
           'dsh-context 的 Context Stats 以 models.dev 谷价 ×2 估算，与官方 USD 价目一致；两边仍不同时，通常来自自定义 provider 的模型映射或实际账单折扣。',
           session.source === 'client'
